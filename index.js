@@ -51,6 +51,17 @@ const IMAGE_MODELS = {
   "gpt-image-2":      "openai/gpt-image-2/text-to-image",
 };
 
+// Edit (image-to-image) model IDs — mirrors app/api/wavespeed/edit/route.ts
+// WaveSpeed field: FLUX Kontext → `image` (string); Nano Banana → `images` (array)
+const EDIT_MODELS = {
+  "nano-banana-pro":  "google/nano-banana-pro/edit",
+  "nano-banana-2":    "google/nano-banana-2/edit",
+  "flux-kontext-max": "wavespeed-ai/flux-kontext-max",
+  "flux-kontext-pro": "wavespeed-ai/flux-kontext-pro",
+  "flux-kontext-dev": "wavespeed-ai/flux-kontext-dev",
+};
+const NANO_BANANA_EDIT = new Set(["nano-banana-pro", "nano-banana-2"]);
+
 const T2V_MODELS = {
   "seedance-2.0":      "bytedance/seedance-2.0/text-to-video",
   "seedance-2.0-fast": "bytedance/seedance-2.0-fast/text-to-video",
@@ -199,7 +210,7 @@ function err(msg) {
 // ── MCP Server ────────────────────────────────────────────────────────────────
 
 const server = new Server(
-  { name: "golden-soul-studio", version: "1.0.0" },
+  { name: "golden-soul-studio", version: "1.1.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -242,6 +253,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "number",
             description: "Number of images to generate: 1-4 (default 1)",
             default: 1,
+          },
+          reference_image_url: {
+            type: "string",
+            description: "URL of a reference/source image to edit or remix. Providing this switches to image-to-image mode using FLUX Kontext or Nano Banana edit models. The prompt describes what to change. Best models: nano-banana-pro (uses `images` array), flux-kontext-max (uses `image` string).",
+          },
+          edit_strength: {
+            type: "number",
+            description: "Only used when reference_image_url is set. 0-100: how strongly to apply the edit (default 80). Lower = stays closer to original, higher = bigger change. Maps to guidance_scale 1–20 for FLUX Kontext.",
+            default: 80,
           },
         },
       },
@@ -417,28 +437,60 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           lighting_preset,
           style_intensity = 50,
           variations = 1,
+          reference_image_url,
+          edit_strength = 80,
         } = args;
 
-        const modelId = IMAGE_MODELS[model] || "wavespeed-ai/flux-2-klein-9b/text-to-image";
-        const size = SIZE_MAP[resolution] || "1024*1024";
         const fullPrompt = lighting_preset ? `${prompt}, ${lighting_preset}` : String(prompt);
+        const hasRef = Boolean(reference_image_url);
 
-        const result = await run(modelId, {
-          prompt: fullPrompt,
-          size,
-          num_images: Math.min(4, Math.max(1, Number(variations))),
-          seed: -1,
-          enable_sync_mode: false,
-          guidance_scale: 3.5 + (Number(style_intensity) / 100) * 3.5,
-        });
+        let modelId, input, section;
 
-        // Save each output to studio_outputs so it appears in the studio history page
+        if (hasRef) {
+          // ── Image-to-image edit mode ──────────────────────────────────────────
+          // Mirrors app/api/wavespeed/edit/route.ts exactly
+          modelId = EDIT_MODELS[model] || "wavespeed-ai/flux-kontext-max";
+          section = "edit";
+          if (NANO_BANANA_EDIT.has(String(model))) {
+            // Nano Banana: `images` array + resolution string
+            input = {
+              images:     [String(reference_image_url)],
+              prompt:     fullPrompt,
+              resolution: "2k",
+            };
+          } else {
+            // FLUX Kontext: `image` string + guidance_scale (1–20)
+            const guidanceScale = 1 + (Number(edit_strength) / 100) * 19;
+            input = {
+              image:          String(reference_image_url),
+              prompt:         fullPrompt,
+              guidance_scale: Math.round(guidanceScale * 10) / 10,
+            };
+          }
+        } else {
+          // ── Text-to-image mode ────────────────────────────────────────────────
+          modelId = IMAGE_MODELS[model] || "wavespeed-ai/flux-2-klein-9b/text-to-image";
+          section = "image";
+          input = {
+            prompt:           fullPrompt,
+            size:             SIZE_MAP[resolution] || "1024*1024",
+            num_images:       Math.min(4, Math.max(1, Number(variations))),
+            seed:             -1,
+            enable_sync_mode: false,
+            guidance_scale:   3.5 + (Number(style_intensity) / 100) * 3.5,
+          };
+        }
+
+        const result = await run(modelId, input);
+
         for (const url of result.outputs) {
           await saveOutput({
-            section:    "image",
+            section,
             model:      modelId,
             prompt:     fullPrompt,
-            settings:   { resolution, variations: Number(variations), style_intensity: Number(style_intensity) },
+            settings:   hasRef
+              ? { reference_image_url, edit_strength: Number(edit_strength), model }
+              : { resolution, variations: Number(variations), style_intensity: Number(style_intensity) },
             output_url: url,
           });
         }
@@ -446,9 +498,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return ok({
           success: true,
           tool: "generate_image",
+          mode: hasRef ? "image-to-image edit" : "text-to-image",
           model: modelId,
           prompt: fullPrompt,
-          resolution,
+          ...(hasRef ? { reference_image_url, edit_strength: Number(edit_strength) } : { resolution }),
           count: result.outputs.length,
           outputs: result.outputs,
           saved_to_history: true,
